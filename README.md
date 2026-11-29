@@ -63,6 +63,32 @@ Second requirement: *the requested user generates a symmetric key to share the d
 - The approve response returns `share_key` (base64) once, with `Cache-Control: no-store`. The UI shows it in a dialog so the owner can send it by email or WhatsApp. The key itself is not written to the database.
 - Rejecting still needs no password.
 
+Third requirement: *the symmetric keys must be stored securely in the system*.
+
+**Done**
+
+- **Approach: envelope encryption.** A symmetric key is never written to the database in the clear. Before it is stored, it is sealed with AES-256-GCM under a **master key** that lives outside the database, in the `OPREC_MASTER_KEY` environment variable (base64 of 32 random bytes). Copying `oprec.db` alone therefore does not reveal any key.
+- `crypto_core.py`:
+  - `load_master_key()` reads and validates the master key. There is no default value: if the variable is missing or malformed, the call fails instead of falling back to something guessable.
+  - `seal_key()` / `open_key()` encrypt and decrypt a key with AES-256-GCM, using a fresh random 12-byte nonce per call. The stored blob is `nonce || tag || ciphertext`. GCM authenticates the blob, so any modification is detected when it is opened.
+  - The owner, item and algorithm (`user_id:item_id:algo`) are bound into the GCM tag as associated data, so a sealed key copied to another row cannot be opened.
+  - `key_fingerprint()` returns the SHA-256 of a key, which identifies it without revealing it.
+- `db.py`: `stored_keys` table with `user_id`, `item_id`, `algorithm`, `sealed_key` (the sealed blob), `fingerprint` and `created_at`. `UNIQUE (item_id, algorithm)` keeps one key per item and algorithm. The raw key is never stored.
+- Endpoints (`app.py`), both behind `login_required` and both requiring the owner's password:
+  - `POST /keys/<item_id>/<algo>`: seals and stores the key of one of my items. The response contains only the fingerprint.
+  - `POST /keys/<item_id>/<algo>/retrieve`: returns the key (base64) to its owner, with `Cache-Control: no-store`.
+- If `OPREC_MASTER_KEY` is not set, both endpoints return a 500 error that says so.
+
+**Setup**
+
+```bash
+export OPREC_MASTER_KEY=$(python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())")
+```
+
+Generate it once and keep it outside the repository. If it is lost or changed, the stored keys cannot be opened again; there is no master key rotation yet.
+
+**Limitation.** Anyone who has both the database and the master key can open every stored key, and these keys are enough to decrypt the matching files without the user's password. The master key must be protected like any other server secret.
+
 ## 4. Running it locally
 
 ```bash
