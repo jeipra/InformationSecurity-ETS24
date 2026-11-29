@@ -27,6 +27,17 @@ CREATE TABLE IF NOT EXISTS item_copies (
     enc_path  TEXT NOT NULL,              -- lokasi file .enc di storage/
     UNIQUE (item_id, algorithm)
 );
+
+CREATE TABLE IF NOT EXISTS stored_keys (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    algorithm   TEXT NOT NULL CHECK (algorithm IN ('AES','DES','RC4')),
+    sealed_key  BLOB NOT NULL,            -- nonce||tag||ciphertext (AES-256-GCM under the master key)
+    fingerprint TEXT NOT NULL,            -- SHA-256 of the key, never the key itself
+    created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (item_id, algorithm)
+);
 """
 
 def get_conn():

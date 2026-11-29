@@ -14,6 +14,8 @@ Features
 Install:  pip install pycryptodome
 """
 
+import base64
+import binascii
 import hashlib
 import hmac
 import os
@@ -265,6 +267,66 @@ def unwrap_key_material(wrapped, private_key_pem):
         return cipher.decrypt(wrapped)
     except ValueError:
         raise ValueError("Wrong private key or the shared key was corrupted")
+
+
+# ----------------------------------------------------------------------
+# 5b. Secure storage of symmetric keys (envelope encryption)
+# ----------------------------------------------------------------------
+# Symmetric keys must never sit in the database in the clear. Before a key is
+# stored it is sealed with AES-256-GCM under a MASTER KEY that lives outside
+# the database (environment variable), so copying oprec.db alone does not
+# reveal any key. GCM also authenticates the blob, and the "aad" (owner, item,
+# algorithm) is bound into the tag, so a sealed key cannot be copied to a
+# different row and still open.
+MASTER_KEY_ENV = "OPREC_MASTER_KEY"   # base64 of 32 random bytes
+GCM_NONCE_SIZE = 12
+GCM_TAG_SIZE = 16
+
+
+def load_master_key():
+    """Read the 32-byte master key from the environment. Fails closed: there
+    is deliberately no default value, so a missing key can never silently
+    fall back to something guessable."""
+    raw = os.environ.get(MASTER_KEY_ENV)
+    if not raw:
+        raise RuntimeError(f"{MASTER_KEY_ENV} is not set")
+    try:
+        key = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise RuntimeError(f"{MASTER_KEY_ENV} is not valid base64")
+    if len(key) != 32:
+        raise RuntimeError(f"{MASTER_KEY_ENV} must decode to exactly 32 bytes")
+    return key
+
+
+def seal_key(key_material, master_key, aad):
+    """Encrypt key_material -> nonce || tag || ciphertext (random nonce per call)."""
+    nonce = get_random_bytes(GCM_NONCE_SIZE)
+    cipher = AES.new(master_key, AES.MODE_GCM, nonce=nonce)
+    cipher.update(aad)
+    ciphertext, tag = cipher.encrypt_and_digest(key_material)
+    return nonce + tag + ciphertext
+
+
+def open_key(sealed, master_key, aad):
+    """Reverse of seal_key(). Raises ValueError if the blob was modified, the
+    master key is wrong, or the aad does not match the row it came from."""
+    if len(sealed) <= GCM_NONCE_SIZE + GCM_TAG_SIZE:
+        raise ValueError("Stored key is corrupted")
+    nonce = sealed[:GCM_NONCE_SIZE]
+    tag = sealed[GCM_NONCE_SIZE:GCM_NONCE_SIZE + GCM_TAG_SIZE]
+    ciphertext = sealed[GCM_NONCE_SIZE + GCM_TAG_SIZE:]
+    cipher = AES.new(master_key, AES.MODE_GCM, nonce=nonce)
+    cipher.update(aad)
+    try:
+        return cipher.decrypt_and_verify(ciphertext, tag)
+    except ValueError:
+        raise ValueError("Stored key is corrupted or the master key is wrong")
+
+
+def key_fingerprint(key_material):
+    """SHA-256 of the key, safe to show or store: identifies a key without revealing it."""
+    return hashlib.sha256(key_material).hexdigest()
 
 
 # ----------------------------------------------------------------------

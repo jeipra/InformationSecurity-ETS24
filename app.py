@@ -12,6 +12,7 @@ from werkzeug.utils import secure_filename
 from crypto_core import (
     encrypt_file, decrypt_file, decrypt_file_with_key, get_key_material,
     generate_rsa_keypair, wrap_key_material, unwrap_key_material,
+    load_master_key, seal_key, open_key, key_fingerprint,
 )
 
 import json
@@ -338,6 +339,101 @@ def unlock_shared(item_id, algo):
                      download_name=row["original_name"])
 
 
+
+
+def _key_aad(user_id, item_id, algo):
+    # Binds a sealed key to its owner/item/algorithm, so it cannot be moved to another row.
+    return f"{user_id}:{item_id}:{algo}".encode()
+
+
+@app.post("/keys/<int:item_id>/<algo>")
+@login_required
+def store_key(item_id, algo):
+    """
+    Store the symmetric key of one of my items securely. The key is sealed
+    with AES-256-GCM under the server's master key before it is written, so
+    the database never holds it in the clear. The response only returns a
+    fingerprint, never the key.
+    """
+    algo = algo.upper()
+    password = request.form.get("password") or ""
+
+    if algo not in {"AES", "DES", "RC4"}:
+        return jsonify(error="Algoritma harus AES, DES, atau RC4"), 400
+    if not password_is_valid(session["user_id"], password):
+        return jsonify(error="Password salah"), 401
+
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT c.enc_path
+               FROM items i JOIN item_copies c ON c.item_id = i.id
+               WHERE i.id = ? AND i.user_id = ? AND c.algorithm = ?""",
+            (item_id, session["user_id"], algo),
+        ).fetchone()
+    if not row:
+        return jsonify(error="Data tidak ditemukan"), 404
+
+    try:
+        master_key = load_master_key()
+    except RuntimeError as e:
+        return jsonify(error=f"Master key belum dikonfigurasi: {e}"), 500
+
+    key_material = get_key_material(row["enc_path"], password)
+    sealed = seal_key(key_material, master_key,
+                      _key_aad(session["user_id"], item_id, algo))
+    fingerprint = key_fingerprint(key_material)
+
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO stored_keys (user_id, item_id, algorithm, sealed_key, fingerprint)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (item_id, algorithm)
+               DO UPDATE SET sealed_key = excluded.sealed_key,
+                             fingerprint = excluded.fingerprint""",
+            (session["user_id"], item_id, algo, sealed, fingerprint),
+        )
+
+    return jsonify(message="Kunci simetris tersimpan aman",
+                   fingerprint=fingerprint), 201
+
+
+@app.post("/keys/<int:item_id>/<algo>/retrieve")
+@login_required
+def retrieve_key(item_id, algo):
+    """
+    Return the stored key of one of my items (base64). Only the owner can
+    read it, and only after confirming their password again.
+    """
+    algo = algo.upper()
+    password = request.form.get("password") or ""
+
+    if algo not in {"AES", "DES", "RC4"}:
+        return jsonify(error="Algoritma harus AES, DES, atau RC4"), 400
+    if not password_is_valid(session["user_id"], password):
+        return jsonify(error="Password salah"), 401
+
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT sealed_key FROM stored_keys
+               WHERE item_id = ? AND user_id = ? AND algorithm = ?""",
+            (item_id, session["user_id"], algo),
+        ).fetchone()
+    if not row:
+        return jsonify(error="Kunci belum tersimpan"), 404
+
+    try:
+        master_key = load_master_key()
+        key_material = open_key(row["sealed_key"], master_key,
+                                _key_aad(session["user_id"], item_id, algo))
+    except RuntimeError as e:
+        return jsonify(error=f"Master key belum dikonfigurasi: {e}"), 500
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+
+    resp = jsonify(key=base64.b64encode(key_material).decode(),
+                   fingerprint=key_fingerprint(key_material))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 PROFILE_FIELDS = ["nama_lengkap", "nrp", "no_hp", "riwayat_medis", "domisili"]
