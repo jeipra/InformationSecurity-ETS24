@@ -127,6 +127,14 @@
     'Penerima tidak ditemukan': 'That recipient was not found.',
     'Wrapped key dan private key wajib diisi': 'Fill in both the wrapped key and your private key.',
     'Private key salah atau wrapped key rusak': 'That private key is wrong, or the wrapped key is corrupted.',
+    'owner_id wajib diisi': 'Choose a user to request from.',
+    'Tidak bisa meminta data milik sendiri': 'You cannot request your own data.',
+    'User tidak ditemukan': 'That user was not found.',
+    'Permintaan ke user ini sudah pernah dikirim': 'You already sent a request to this user.',
+    'Permintaan tidak ditemukan': 'That request was not found.',
+    'Permintaan sudah diputuskan': 'This request has already been decided.',
+    'Peminta belum punya public key': 'The requester has no public key yet, so a key cannot be wrapped for them.',
+    'Kamu belum punya data untuk dibagikan': 'You have no data to share yet. Submit your details or files first.',
   };
 
   class ApiError extends Error {
@@ -194,7 +202,7 @@
   }
 
   //State
-  const state = { user: null, password: null, items: [], uploading: 0 };
+  const state = { user: null, password: null, items: [], uploading: 0, users: [], incoming: [], outgoing: [], shared: [] };
   const CANCELLED = Symbol('cancelled');
 
   window.addEventListener('beforeunload', (e) => {
@@ -274,8 +282,10 @@
 
   function resetSession(message) {
     state.user = null; state.password = null; state.items = [];
+    state.users = []; state.incoming = []; state.outgoing = []; state.shared = [];
     try { sessionStorage.removeItem('oprec_user'); } catch { /* storage unavailable */ }
     renderVault();
+    renderRequests();
     showAuth(message);
   }
 
@@ -314,16 +324,17 @@
     });
   }
 
+  const TAB_NAMES = ['submit', 'vault', 'requests'];
   function setTab(name) {
-    const isSubmit = name === 'submit';
-    $('#nav-submit').setAttribute('aria-selected', String(isSubmit));
-    $('#nav-vault').setAttribute('aria-selected', String(!isSubmit));
-    $('#panel-submit').hidden = !isSubmit;
-    $('#panel-vault').hidden = isSubmit;
+    TAB_NAMES.forEach((t) => {
+      $(`#nav-${t}`).setAttribute('aria-selected', String(t === name));
+      $(`#panel-${t}`).hidden = t !== name;
+    });
     window.scrollTo({ top: 0 });
-    if (!isSubmit) refreshItems();
+    if (name === 'vault') refreshItems();
+    if (name === 'requests') refreshRequests();
   }
-  wireTabs([$('#nav-submit'), $('#nav-vault')], (t) => setTab(t.id === 'nav-submit' ? 'submit' : 'vault'));
+  wireTabs(TAB_NAMES.map((t) => $(`#nav-${t}`)), (t) => setTab(t.id.replace('nav-', '')));
 
   //Private key (shown once, right after registration)
   function showPrivateKey(pem, username) {
@@ -784,6 +795,198 @@
       btn.disabled = false; btn.textContent = 'Decrypt and download';
     }
   });
+
+  //Requests: ask another user for their data, decide on requests, open shared items
+  const STATUS_TEXT = { pending: 'Pending', approved: 'Approved', rejected: 'Rejected' };
+
+  async function refreshRequests() {
+    try {
+      const [users, incoming, outgoing, shared] = await Promise.all(
+        ['/users', '/requests/incoming', '/requests/outgoing', '/shared'].map((p) => request(p).then((r) => r.json())));
+      state.users = users.users || [];
+      state.incoming = incoming.requests || [];
+      state.outgoing = outgoing.requests || [];
+      state.shared = shared.shares || [];
+      renderRequests();
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  function emptyNote(text) {
+    return el('p', { class: 'muted small', text });
+  }
+
+  // Disable a row's buttons while one of them is working, restore afterwards.
+  async function withBusy(btn, busyText, action) {
+    const group = btn.closest('.item');
+    const original = btn.textContent;
+    $$('button', group).forEach((b) => { b.disabled = true; });
+    btn.textContent = busyText;
+    try { return await action(); }
+    finally {
+      btn.textContent = original;
+      $$('button', group).forEach((b) => { b.disabled = false; });
+    }
+  }
+
+  function renderRequests() {
+    $('#requests-count').textContent = String(state.incoming.filter((r) => r.status === 'pending').length);
+
+    // Users I can ask
+    const sentTo = new Map(state.outgoing.map((r) => [r.owner_id, r.status]));
+    $('#req-users').replaceChildren(state.users.length
+      ? el('div', { class: 'items' }, state.users.map((u) => {
+        const sent = sentTo.get(u.id);
+        const btn = el('button', {
+          type: 'button', class: 'copy-btn', disabled: !!sent,
+          text: sent ? `Request ${sent}` : 'Request access',
+          'aria-label': sent ? `Request to ${u.username} is ${sent}` : `Request access to ${u.username}'s data`,
+        });
+        btn.addEventListener('click', () => sendRequest(btn, u));
+        return el('div', { class: 'item' },
+          el('div', { class: 'item-main' }, el('div', { class: 'item-name', text: u.username })),
+          el('div', { class: 'copies' }, btn));
+      }))
+      : emptyNote('No other users yet.'));
+
+    // Requests sent to me
+    $('#req-incoming').replaceChildren(state.incoming.length
+      ? el('div', { class: 'items' }, state.incoming.map((r) => {
+        const buttons = [];
+        if (r.status === 'pending') {
+          const ok = el('button', { type: 'button', class: 'copy-btn', text: 'Approve', 'aria-label': `Approve request from ${r.requester}` });
+          ok.addEventListener('click', () => approveRequest(ok, r));
+          const no = el('button', { type: 'button', class: 'copy-btn', text: 'Reject', 'aria-label': `Reject request from ${r.requester}` });
+          no.addEventListener('click', () => rejectRequest(no, r));
+          buttons.push(ok, no);
+        }
+        return el('div', { class: 'item' },
+          el('div', { class: 'item-main' },
+            el('div', { class: 'item-name', text: r.requester }),
+            el('div', { class: 'item-meta', text: `${STATUS_TEXT[r.status]} · ${formatDate(r.created_at)}` })),
+          el('div', { class: 'copies' }, buttons));
+      }))
+      : emptyNote('Nobody has requested your data.'));
+
+    // Requests I sent
+    $('#req-outgoing').replaceChildren(state.outgoing.length
+      ? el('div', { class: 'items' }, state.outgoing.map((r) => el('div', { class: 'item' },
+        el('div', { class: 'item-main' },
+          el('div', { class: 'item-name', text: r.owner }),
+          el('div', { class: 'item-meta', text: `${STATUS_TEXT[r.status]} · ${formatDate(r.created_at)}` })))))
+      : emptyNote('You have not requested anyone\'s data.'));
+
+    renderShared();
+  }
+
+  async function sendRequest(btn, user) {
+    try {
+      await withBusy(btn, 'Sending…', () => request('/requests', { method: 'POST', json: { owner_id: user.id } }));
+      toast(`Request sent to ${user.username}.`);
+      refreshRequests();
+    } catch (err) {
+      handleError(err);
+      refreshRequests();
+    }
+  }
+
+  async function rejectRequest(btn, r) {
+    try {
+      await withBusy(btn, 'Rejecting…', () => request(`/requests/${r.id}/reject`, { method: 'POST' }));
+      toast(`Request from ${r.requester} rejected.`);
+    } catch (err) {
+      handleError(err);
+    }
+    refreshRequests();
+  }
+
+  async function approveRequest(btn, r) {
+    try {
+      const out = await withBusy(btn, 'Approving…', () =>
+        withPassword(`Your password decrypts your data so it can be re-encrypted for ${r.requester}.`, (pw) =>
+          request(`/requests/${r.id}/approve`, { method: 'POST', json: { password: pw } }).then((res) => res.json())));
+      if (out === CANCELLED) return;
+      $('#ap-requester').textContent = r.requester;
+      $('#ap-meta').textContent = `${out.item_count} item${out.item_count === 1 ? '' : 's'} re-encrypted under a new random key (share ID ${out.share_id}).`;
+      $('#ap-text').value = out.wrapped_key;
+      $('#approve-dialog').showModal();
+    } catch (err) {
+      handleError(err);
+    }
+    refreshRequests();
+  }
+
+  $('#ap-copy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText($('#ap-text').value); toast('Wrapped key copied.'); }
+    catch { $('#ap-text').select(); toast('Copy failed. The text is selected, press Ctrl+C.', 'error'); }
+  });
+  $('#approve-dialog').addEventListener('close', () => { $('#ap-text').value = ''; });
+
+  function renderShared() {
+    const root = $('#req-shared');
+    // keep whatever the user already pasted when the list re-renders
+    const typed = {};
+    $$('textarea', root).forEach((t) => { typed[t.id] = t.value; });
+
+    if (!state.shared.length) {
+      root.replaceChildren(emptyNote('Nothing has been shared with you yet.'));
+      return;
+    }
+    root.replaceChildren(...state.shared.map((s) => {
+      const wId = `sw-${s.share_id}`;
+      const pId = `sp-${s.share_id}`;
+      const wrapped = el('textarea', { id: wId, class: 'pem-box', rows: '3' });
+      const priv = el('textarea', { id: pId, class: 'pem-box', rows: '6', placeholder: '-----BEGIN PRIVATE KEY-----' });
+      wrapped.value = typed[wId] || '';
+      priv.value = typed[pId] || '';
+      const err = el('p', { class: 'field-error', role: 'alert' });
+
+      const rows = s.items.map((it) => {
+        const btn = el('button', { type: 'button', class: 'copy-btn', text: 'Decrypt and download', 'aria-label': `Decrypt and download ${itemLabel(it)}` });
+        btn.addEventListener('click', () => openSharedItem(btn, s, it, wrapped, priv, err));
+        return el('div', { class: 'item' },
+          el('div', { class: 'item-main' },
+            el('div', { class: 'item-name', text: itemLabel(it) }),
+            el('div', { class: 'item-meta', text: it.kind === 'PROFILE' ? 'Personal data (JSON file)' : it.kind })),
+          el('div', { class: 'copies' }, btn));
+      });
+
+      return el('section', { class: 'group', 'aria-labelledby': `sh-h-${s.share_id}` },
+        el('h2', { id: `sh-h-${s.share_id}` }, `From ${s.owner}`, el('span', { class: 'muted', text: `share ${s.share_id} · ${formatDate(s.created_at)}` })),
+        el('div', { class: 'field' }, el('label', { for: wId, text: 'Wrapped key (sent to you)' }), wrapped),
+        el('div', { class: 'field' },
+          el('label', { for: pId, text: 'Your private key' }), priv,
+          el('p', { class: 'hint', text: 'The key you saved at registration. Sent for this request only, never stored.' })),
+        err,
+        el('div', { class: 'items' }, rows));
+    }));
+  }
+
+  async function openSharedItem(btn, share, item, wrappedEl, privEl, errEl) {
+    const wrapped = wrappedEl.value.trim();
+    const priv = privEl.value.trim();
+    errEl.textContent = '';
+    if (!wrapped || !priv) { errEl.textContent = 'Fill in both the wrapped key and your private key.'; return; }
+    try {
+      const blob = await withBusy(btn, 'Decrypting…', async () => {
+        const form = new FormData();
+        form.append('wrapped_key', wrapped);
+        form.append('private_key', priv);
+        const res = await request(`/shared/${share.share_id}/${item.item_id}`, { method: 'POST', form });
+        item.filename = filenameFromResponse(res, item.original_name);
+        return res.blob();
+      });
+      const url = URL.createObjectURL(blob);
+      const a = el('a', { href: url, download: item.filename });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      toast(`${item.filename} decrypted and downloaded.`);
+    } catch (err) {
+      if (err.sessionExpired) { resetSession(err.message); return; }
+      errEl.textContent = err.message;
+    }
+  }
 
   //Boot
   (async function boot() {

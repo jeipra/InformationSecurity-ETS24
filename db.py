@@ -28,6 +28,35 @@ CREATE TABLE IF NOT EXISTS item_copies (
     UNIQUE (item_id, algorithm)
 );
 
+CREATE TABLE IF NOT EXISTS access_requests (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    requester_id INTEGER NOT NULL REFERENCES users(id),
+    owner_id     INTEGER NOT NULL REFERENCES users(id),
+    status       TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending','approved','rejected')),
+    created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (requester_id, owner_id),
+    CHECK (requester_id <> owner_id)
+);
+
+CREATE TABLE IF NOT EXISTS shares (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id   INTEGER NOT NULL UNIQUE REFERENCES access_requests(id),
+    owner_id     INTEGER NOT NULL REFERENCES users(id),
+    requester_id INTEGER NOT NULL REFERENCES users(id),
+    sealed_key   BLOB NOT NULL,           -- the share key, AES-256-GCM under the master key
+    fingerprint  TEXT NOT NULL,           -- SHA-256 of the share key, never the key itself
+    created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS share_items (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    share_id INTEGER NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
+    item_id  INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    enc_path TEXT NOT NULL,               -- copy of the item encrypted under the share key
+    UNIQUE (share_id, item_id)
+);
+
 CREATE TABLE IF NOT EXISTS stored_keys (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id     INTEGER NOT NULL REFERENCES users(id),

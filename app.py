@@ -13,7 +13,9 @@ from crypto_core import (
     encrypt_file, decrypt_file, decrypt_file_with_key, get_key_material,
     generate_rsa_keypair, wrap_key_material, unwrap_key_material,
     load_master_key, seal_key, open_key, key_fingerprint,
+    generate_symmetric_key, encrypt_file_with_key, decrypt_shared_file,
 )
+import sqlite3
 
 import json
 
@@ -339,6 +341,271 @@ def unlock_shared(item_id, algo):
                      download_name=row["original_name"])
 
 
+
+
+# ----------------------------------------------------------------------
+# Access requests: a user asks another user for their private data.
+# Access is per user: one approved request covers all of the owner's items.
+# ----------------------------------------------------------------------
+@app.get("/users")
+@login_required
+def list_users():
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, username FROM users WHERE id <> ? ORDER BY username",
+            (session["user_id"],),
+        ).fetchall()
+    return jsonify(users=[dict(r) for r in rows])
+
+
+@app.post("/requests")
+@login_required
+def create_request():
+    data = request.get_json(silent=True) or {}
+    try:
+        owner_id = int(data.get("owner_id"))
+    except (TypeError, ValueError):
+        return jsonify(error="owner_id wajib diisi"), 400
+
+    if owner_id == session["user_id"]:
+        return jsonify(error="Tidak bisa meminta data milik sendiri"), 400
+
+    with get_conn() as conn:
+        owner = conn.execute("SELECT id FROM users WHERE id = ?", (owner_id,)).fetchone()
+        if not owner:
+            return jsonify(error="User tidak ditemukan"), 404
+        try:
+            cur = conn.execute(
+                "INSERT INTO access_requests (requester_id, owner_id) VALUES (?, ?)",
+                (session["user_id"], owner_id),
+            )
+        except sqlite3.IntegrityError:
+            return jsonify(error="Permintaan ke user ini sudah pernah dikirim"), 409
+
+    return jsonify(message="Permintaan terkirim", request_id=cur.lastrowid), 201
+
+
+@app.get("/requests/incoming")
+@login_required
+def incoming_requests():
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT r.id, u.username AS requester, r.status, r.created_at
+               FROM access_requests r JOIN users u ON u.id = r.requester_id
+               WHERE r.owner_id = ? ORDER BY r.id DESC""",
+            (session["user_id"],),
+        ).fetchall()
+    return jsonify(requests=[dict(r) for r in rows])
+
+
+@app.get("/requests/outgoing")
+@login_required
+def outgoing_requests():
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT r.id, r.owner_id, u.username AS owner, r.status, r.created_at
+               FROM access_requests r JOIN users u ON u.id = r.owner_id
+               WHERE r.requester_id = ? ORDER BY r.id DESC""",
+            (session["user_id"],),
+        ).fetchall()
+    return jsonify(requests=[dict(r) for r in rows])
+
+
+def _remove_files(paths):
+    for p in paths:
+        if os.path.exists(p):
+            os.remove(p)
+
+
+@app.post("/requests/<int:request_id>/approve")
+@login_required
+def approve_request(request_id):
+    """
+    The owner approves a request. The server then:
+      1. makes a fresh random 256-bit share key (generate_symmetric_key),
+      2. decrypts each of the owner's items with the owner's password and
+         re-encrypts a copy under the share key (the owner's own copies are
+         untouched),
+      3. stores the share key sealed under the master key (never in the clear),
+      4. returns the share key wrapped with the REQUESTER's RSA public key.
+    The owner passes that wrapped key on by email/WhatsApp. Only the
+    requester's private key can open it, so the channel can be insecure.
+    """
+    data = request.get_json(silent=True) or {}
+    password = data.get("password") or ""
+
+    if not password_is_valid(session["user_id"], password):
+        return jsonify(error="Password salah"), 401
+
+    with get_conn() as conn:
+        req = conn.execute(
+            """SELECT r.id, r.requester_id, r.status, u.public_key
+               FROM access_requests r JOIN users u ON u.id = r.requester_id
+               WHERE r.id = ? AND r.owner_id = ?""",
+            (request_id, session["user_id"]),
+        ).fetchone()
+    if not req:
+        return jsonify(error="Permintaan tidak ditemukan"), 404
+    if req["status"] != "pending":
+        return jsonify(error="Permintaan sudah diputuskan"), 409
+    if not req["public_key"]:
+        return jsonify(error="Peminta belum punya public key"), 400
+
+    try:
+        master_key = load_master_key()
+    except RuntimeError as e:
+        return jsonify(error=f"Master key belum dikonfigurasi: {e}"), 500
+
+    with get_conn() as conn:
+        items = conn.execute(
+            """SELECT i.id, c.enc_path
+               FROM items i JOIN item_copies c ON c.item_id = i.id
+               WHERE i.user_id = ? AND c.algorithm = 'AES' ORDER BY i.id""",
+            (session["user_id"],),
+        ).fetchall()
+    if not items:
+        return jsonify(error="Kamu belum punya data untuk dibagikan"), 400
+
+    share_key = generate_symmetric_key()
+    created = []          # (item_id, path) of the share copies written so far
+    try:
+        for it in items:
+            tmp_path = os.path.join("tmp", uuid.uuid4().hex)
+            out_path = os.path.join("storage", f"{uuid.uuid4().hex}.share.enc")
+            try:
+                decrypt_file(it["enc_path"], tmp_path, password)
+                encrypt_file_with_key(tmp_path, out_path, share_key)
+            except Exception:
+                _remove_files([out_path])
+                raise
+            finally:
+                _remove_files([tmp_path])
+            created.append((it["id"], out_path))
+
+        wrapped = wrap_key_material(share_key, req["public_key"].encode())
+        sealed = seal_key(share_key, master_key,
+                          f"share:{session['user_id']}:{request_id}".encode())
+        fingerprint = key_fingerprint(share_key)
+
+        with get_conn() as conn:
+            cur = conn.execute(
+                "UPDATE access_requests SET status = 'approved' WHERE id = ? AND status = 'pending'",
+                (request_id,),
+            )
+            decided = cur.rowcount == 1
+            if decided:
+                share_id = conn.execute(
+                    """INSERT INTO shares (request_id, owner_id, requester_id, sealed_key, fingerprint)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (request_id, session["user_id"], req["requester_id"], sealed, fingerprint),
+                ).lastrowid
+                conn.executemany(
+                    "INSERT INTO share_items (share_id, item_id, enc_path) VALUES (?, ?, ?)",
+                    [(share_id, item_id, p) for item_id, p in created],
+                )
+    except ValueError as e:
+        _remove_files([p for _, p in created])
+        return jsonify(error=str(e)), 400
+    except Exception:
+        _remove_files([p for _, p in created])
+        raise
+
+    if not decided:       # someone else decided between our check and our update
+        _remove_files([p for _, p in created])
+        return jsonify(error="Permintaan sudah diputuskan"), 409
+
+    resp = jsonify(message="Permintaan disetujui",
+                   share_id=share_id,
+                   item_count=len(created),
+                   wrapped_key=base64.b64encode(wrapped).decode(),
+                   fingerprint=fingerprint)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/requests/<int:request_id>/reject")
+@login_required
+def reject_request(request_id):
+    with get_conn() as conn:
+        cur = conn.execute(
+            """UPDATE access_requests SET status = 'rejected'
+               WHERE id = ? AND owner_id = ? AND status = 'pending'""",
+            (request_id, session["user_id"]),
+        )
+        if cur.rowcount == 1:
+            return jsonify(message="Permintaan ditolak")
+        exists = conn.execute(
+            "SELECT 1 FROM access_requests WHERE id = ? AND owner_id = ?",
+            (request_id, session["user_id"]),
+        ).fetchone()
+    if not exists:
+        return jsonify(error="Permintaan tidak ditemukan"), 404
+    return jsonify(error="Permintaan sudah diputuskan"), 409
+
+
+@app.get("/shared")
+@login_required
+def list_shared():
+    """What others have shared with me: one entry per approved request."""
+    with get_conn() as conn:
+        shares = conn.execute(
+            """SELECT s.id AS share_id, u.username AS owner, s.created_at
+               FROM shares s JOIN users u ON u.id = s.owner_id
+               WHERE s.requester_id = ? ORDER BY s.id DESC""",
+            (session["user_id"],),
+        ).fetchall()
+        out = []
+        for s in shares:
+            items = conn.execute(
+                """SELECT i.id AS item_id, i.kind, i.original_name
+                   FROM share_items si JOIN items i ON i.id = si.item_id
+                   WHERE si.share_id = ? ORDER BY i.id""",
+                (s["share_id"],),
+            ).fetchall()
+            out.append({**dict(s), "items": [dict(i) for i in items]})
+    return jsonify(shares=out)
+
+
+@app.post("/shared/<int:share_id>/<int:item_id>")
+@login_required
+def open_shared_item(share_id, item_id):
+    """
+    Decrypt one item of a share. The requester sends the wrapped key the owner
+    delivered, plus their own RSA private key (used for this request only,
+    never stored). The server unwraps the share key and decrypts with it.
+    """
+    wrapped_b64 = request.form.get("wrapped_key") or ""
+    private_key_pem = request.form.get("private_key") or ""
+    if not wrapped_b64 or not private_key_pem:
+        return jsonify(error="Wrapped key dan private key wajib diisi"), 400
+
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT i.original_name, si.enc_path
+               FROM shares s
+               JOIN share_items si ON si.share_id = s.id
+               JOIN items i ON i.id = si.item_id
+               WHERE s.id = ? AND si.item_id = ? AND s.requester_id = ?""",
+            (share_id, item_id, session["user_id"]),
+        ).fetchone()
+    if not row:
+        return jsonify(error="Data tidak ditemukan"), 404
+
+    out_path = os.path.join("tmp", uuid.uuid4().hex)
+    try:
+        wrapped = base64.b64decode(wrapped_b64, validate=True)
+        share_key = unwrap_key_material(wrapped, private_key_pem.encode())
+        decrypt_shared_file(row["enc_path"], out_path, share_key)
+        with open(out_path, "rb") as f:
+            data = f.read()
+    except (ValueError, binascii.Error):
+        return jsonify(error="Private key salah atau wrapped key rusak"), 400
+    finally:
+        if os.path.exists(out_path):
+            os.remove(out_path)
+
+    return send_file(BytesIO(data), as_attachment=True,
+                     download_name=row["original_name"])
 
 
 def _key_aad(user_id, item_id, algo):

@@ -24,6 +24,7 @@ import time
 
 from Crypto.Cipher import AES, DES, ARC4, PKCS1_OAEP
 from Crypto.PublicKey import RSA
+from Crypto.Protocol.KDF import HKDF
 from Crypto.Hash import SHA256
 from Crypto.Random import get_random_bytes
 
@@ -267,6 +268,64 @@ def unwrap_key_material(wrapped, private_key_pem):
         return cipher.decrypt(wrapped)
     except ValueError:
         raise ValueError("Wrong private key or the shared key was corrupted")
+
+
+# ----------------------------------------------------------------------
+# 5a. Share key: a random symmetric key made when an owner approves a request
+# ----------------------------------------------------------------------
+# The owner's own files are encrypted under keys derived from their password,
+# so that key can never be given to someone else. Instead, on approval the
+# server makes a fresh random 256-bit key and re-encrypts a copy of each of
+# the owner's items under it. The requester only ever receives this share key
+# (wrapped with their RSA public key), never the owner's password.
+SHARE_KEY_SIZE = 32
+SHARE_KDF_CONTEXT = b"oprec-share-v1"
+
+
+def generate_symmetric_key():
+    """A fresh random 256-bit key from the OS CSPRNG."""
+    return get_random_bytes(SHARE_KEY_SIZE)
+
+
+def _expand_share_key(key):
+    """HKDF-SHA256: one share key -> 32-byte cipher key + 32-byte MAC key
+    (the same two-key split derive_keys() makes, so the key is never used for
+    both jobs). Returns the 64 bytes decrypt_file_with_key() expects."""
+    if len(key) != SHARE_KEY_SIZE:
+        raise ValueError("Share key must be 32 bytes")
+    return HKDF(key, 64, b"", SHA256, context=SHARE_KDF_CONTEXT)
+
+
+def encrypt_file_with_key(in_path, out_path, key, chunk_size=CHUNK_SIZE):
+    """
+    Encrypt in_path -> out_path with AES-256-OFB under a share key.
+    Same file layout as encrypt_file(): [header][ciphertext ...][HMAC tag].
+    No password is involved, so no PBKDF2 (iterations is stored as 0).
+    """
+    material = _expand_share_key(key)
+    enc_key, mac_key = material[:32], material[32:]
+    salt = get_random_bytes(SALT_SIZE)           # unused here, kept for the shared header layout
+    iv = get_random_bytes(IV_SIZE["AES"])
+    header = _build_header("AES", "OFB", 0, salt, iv)
+
+    cipher = make_cipher("AES", "OFB", enc_key, iv)
+    mac = hmac.new(mac_key, header, hashlib.sha256)
+
+    with open(in_path, "rb") as fin, open(out_path, "wb") as fout:
+        fout.write(header)
+        while True:
+            chunk = fin.read(chunk_size)
+            if not chunk:
+                break
+            encrypted = cipher.encrypt(chunk)
+            mac.update(encrypted)
+            fout.write(encrypted)
+        fout.write(mac.digest())
+
+
+def decrypt_shared_file(in_path, out_path, key, chunk_size=CHUNK_SIZE):
+    """Reverse of encrypt_file_with_key(): decrypt with the share key alone."""
+    decrypt_file_with_key(in_path, out_path, _expand_share_key(key), chunk_size)
 
 
 # ----------------------------------------------------------------------

@@ -139,6 +139,7 @@
       <nav class="tabs" role="tablist" aria-label="Sections">
         <button type="button" role="tab" id="nav-submit" aria-selected="true" aria-controls="panel-submit">Submit</button>
         <button type="button" role="tab" id="nav-vault" aria-selected="false" aria-controls="panel-vault">My vault <span class="count" id="vault-count">0</span></button>
+        <button type="button" role="tab" id="nav-requests" aria-selected="false" aria-controls="panel-requests">Requests <span class="count" id="requests-count">0</span></button>
       </nav>
 
       <div class="who">
@@ -252,6 +253,46 @@
         </form>
       </section>
     </section>
+
+    <!--REQUESTS-->
+    <section id="panel-requests" role="tabpanel" aria-labelledby="nav-requests" hidden>
+      <div class="page-head">
+        <h1>Requests</h1>
+        <p class="muted">Ask another user for their private data, or decide on requests sent to you. One approved request covers all of that user's items.</p>
+      </div>
+
+      <section class="card" id="req-users-card">
+        <div class="card-head">
+          <h2>Request access</h2>
+          <p class="muted">Pick a user whose data you want to see.</p>
+        </div>
+        <div id="req-users"></div>
+      </section>
+
+      <section class="card" id="req-incoming-card">
+        <div class="card-head">
+          <h2>Incoming requests</h2>
+          <p class="muted">Approving needs your password. It makes a new random key for the requester, and you send it to them yourself (email, WhatsApp). Your own encrypted copies stay unchanged.</p>
+        </div>
+        <div id="req-incoming"></div>
+      </section>
+
+      <section class="card" id="req-outgoing-card">
+        <div class="card-head">
+          <h2>My requests</h2>
+          <p class="muted">Requests you sent, and their status.</p>
+        </div>
+        <div id="req-outgoing"></div>
+      </section>
+
+      <section class="card" id="req-shared-card">
+        <div class="card-head">
+          <h2>Shared with me</h2>
+          <p class="muted">Once a request is approved and you have received the wrapped key, paste it here with your private key to decrypt that user's items. You never need their password.</p>
+        </div>
+        <div id="req-shared"></div>
+      </section>
+    </section>
   </main>
 </div>
 
@@ -321,6 +362,23 @@
       <button type="submit" class="btn btn-primary" id="sh-submit">Wrap key for recipient</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="approve-dialog" aria-labelledby="ap-title" class="wide">
+  <h2 id="ap-title">Request approved</h2>
+  <p class="muted small" id="ap-meta"></p>
+  <div class="notice notice-warn">
+    <strong>Shown once.</strong>
+    Send this wrapped key to <span id="ap-requester"></span> over email, WhatsApp, or any channel you already use. It is encrypted with their public key, so only their private key can open it.
+  </div>
+  <div class="field">
+    <label for="ap-text">Wrapped key</label>
+    <textarea id="ap-text" class="pem-box" rows="5" readonly></textarea>
+  </div>
+  <div class="dialog-actions">
+    <button type="button" class="btn btn-quiet" id="ap-copy">Copy</button>
+    <button type="button" class="btn btn-primary" data-close>Done</button>
+  </div>
 </dialog>
 
 <dialog id="profile-dialog" aria-labelledby="pd-title">

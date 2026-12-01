@@ -51,17 +51,22 @@ Progress so far, for the first requirement: *a user can request to see the priva
   - `POST /requests`: send a request to a user. Rejected for yourself (400), an unknown user (404) or a duplicate (409).
   - `GET /requests/incoming` and `GET /requests/outgoing`: requests sent to me and requests I sent, with their status.
   - `POST /requests/<id>/approve` and `/reject`: only the owner can decide, and only while the request is still `pending`.
-- UI: a new **Requests** tab (`static/index.html`, `static/js/app.js`) with the user list and a Request access button, incoming requests with Approve / Reject, and the status of my own requests.
+- UI: a new **Requests** tab (`static/index.html`, `static/js/app.js`) with the user list and a Request access button, incoming requests with Approve / Reject, the status of my own requests, and a **Shared with me** list where an approved requester decrypts the owner's items.
 
 Second requirement: *the requested user generates a symmetric key to share the data to the requesting user*.
 
 **Done**
 
 - Approving a request (`POST /requests/<id>/approve`) now needs the owner's password. The server decrypts each of the owner's items (all kinds, including the profile) and re-encrypts one copy per item under a fresh random 256-bit key (`generate_symmetric_key()`, AES-256-OFB, HMAC tag). The requester never needs the owner's password, and the owner's own password-encrypted copies are left unchanged.
-- `crypto_core.py`: `generate_symmetric_key()`, `encrypt_file_with_key()` and `decrypt_file_with_key()`. The raw key is split into a cipher key and a MAC key with HKDF-SHA256.
-- `db.py`: `shares` (one per approved request, holds only the key's SHA-256 fingerprint) and `share_items` (path of each key-encrypted copy).
-- The approve response returns `share_key` (base64) once, with `Cache-Control: no-store`. The UI shows it in a dialog so the owner can send it by email or WhatsApp. The key itself is not written to the database.
+- `crypto_core.py`: `generate_symmetric_key()` (32 random bytes from the OS CSPRNG), `encrypt_file_with_key()` and `decrypt_shared_file()`. The share key is split into a cipher key and a MAC key with HKDF-SHA256, the same two-key split `derive_keys()` makes for passwords.
+- `db.py`: `shares` (one per approved request: owner, requester, the sealed share key and its SHA-256 fingerprint) and `share_items` (path of each key-encrypted copy).
 - Rejecting still needs no password.
+
+Delivery of the key to the requester (the key itself is exchanged outside the application, so it must be protected on the way):
+
+- The approve response (`Cache-Control: no-store`) returns `wrapped_key`: the share key encrypted with the **requester's RSA public key** (RSA-2048-OAEP-SHA256, the existing `wrap_key_material()`). The UI shows it once in a dialog, and the owner sends it by email or WhatsApp. Anyone who intercepts it cannot use it without the requester's private key, which the requester saved at registration and which the server never stores.
+- `GET /shared`: the shares made for me, with the items in each.
+- `POST /shared/<share_id>/<item_id>`: the requester sends the wrapped key and their private key (used for this request only, never stored). The server unwraps the share key and decrypts that item. Only the requester of that share can call it; anyone else gets 404.
 
 Third requirement: *the symmetric keys must be stored securely in the system*.
 
@@ -73,11 +78,12 @@ Third requirement: *the symmetric keys must be stored securely in the system*.
   - `seal_key()` / `open_key()` encrypt and decrypt a key with AES-256-GCM, using a fresh random 12-byte nonce per call. The stored blob is `nonce || tag || ciphertext`. GCM authenticates the blob, so any modification is detected when it is opened.
   - The owner, item and algorithm (`user_id:item_id:algo`) are bound into the GCM tag as associated data, so a sealed key copied to another row cannot be opened.
   - `key_fingerprint()` returns the SHA-256 of a key, which identifies it without revealing it.
+- The share key made on approval (second requirement) is stored this way too: sealed with the master key into `shares.sealed_key`, with `share:<owner_id>:<request_id>` as associated data. Only its fingerprint is stored next to it.
 - `db.py`: `stored_keys` table with `user_id`, `item_id`, `algorithm`, `sealed_key` (the sealed blob), `fingerprint` and `created_at`. `UNIQUE (item_id, algorithm)` keeps one key per item and algorithm. The raw key is never stored.
 - Endpoints (`app.py`), both behind `login_required` and both requiring the owner's password:
   - `POST /keys/<item_id>/<algo>`: seals and stores the key of one of my items. The response contains only the fingerprint.
   - `POST /keys/<item_id>/<algo>/retrieve`: returns the key (base64) to its owner, with `Cache-Control: no-store`.
-- If `OPREC_MASTER_KEY` is not set, both endpoints return a 500 error that says so.
+- If `OPREC_MASTER_KEY` is not set, these two endpoints and `POST /requests/<id>/approve` return a 500 error that says so. Approve checks this before it re-encrypts anything, and the request stays `pending`.
 
 **Setup**
 
@@ -96,14 +102,14 @@ pip install -r requirements.txt
 python app.py
 ```
 
-Open `http://localhost:5000/`. `oprec.db`, `storage/` and `tmp/` are created automatically and are git-ignored, since they hold real user data once used. Set a real `SECRET_KEY` environment variable before deploying beyond localhost; the fallback in `app.py` is for local development only.
+Before approving a request, set `OPREC_MASTER_KEY` (see Assignment 2, third requirement). Open `http://localhost:5000/`. `oprec.db`, `storage/` and `tmp/` are created automatically and are git-ignored, since they hold real user data once used. Set a real `SECRET_KEY` environment variable before deploying beyond localhost; the fallback in `app.py` is for local development only.
 
 ## 5. Project structure
 
 ```
 app.py            Flask routes: auth, profile, upload, download, access requests
-crypto_core.py     AES/DES/RC4 encryption, PBKDF2, HMAC, benchmark()
-db.py              SQLite schema (users, items, item_copies, access_requests) and connection helper
+crypto_core.py     AES/DES/RC4 encryption, PBKDF2, HMAC, RSA key wrapping, share keys, master-key sealing, benchmark()
+db.py              SQLite schema (users, items, item_copies, access_requests, shares, share_items, stored_keys) and connection helper
 static/            Frontend: index.html, app.js, style.css
 ```
 
