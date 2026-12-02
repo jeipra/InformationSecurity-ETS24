@@ -108,6 +108,8 @@ input[aria-invalid=true], textarea[aria-invalid=true] { border-color: var(--red)
 
 .notice { border-radius: var(--r-sm); padding: 10px 12px; font-size: .9rem; }
 .notice-warn { background: var(--amber-wash); color: var(--amber-ink); border: 1px solid #f0cf86; }
+.notice-ok { background: var(--green-wash); color: var(--green); border: 1px solid #9fd3b8; }
+.notice-bad { background: var(--red-wash); color: var(--red); border: 1px solid #f0b3ae; }
 
 /*segmented control*/
 .seg { display: grid; grid-template-columns: 1fr 1fr; background: var(--line-soft); border-radius: var(--r-sm); padding: 3px; margin: 22px 0 20px; }

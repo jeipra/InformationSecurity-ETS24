@@ -140,6 +140,7 @@
         <button type="button" role="tab" id="nav-submit" aria-selected="true" aria-controls="panel-submit">Submit</button>
         <button type="button" role="tab" id="nav-vault" aria-selected="false" aria-controls="panel-vault">My vault <span class="count" id="vault-count">0</span></button>
         <button type="button" role="tab" id="nav-requests" aria-selected="false" aria-controls="panel-requests">Requests <span class="count" id="requests-count">0</span></button>
+        <button type="button" role="tab" id="nav-signatures" aria-selected="false" aria-controls="panel-signatures">Signatures</button>
       </nav>
 
       <div class="who">
@@ -293,6 +294,40 @@
         <div id="req-shared"></div>
       </section>
     </section>
+
+    <!--SIGNATURES-->
+    <section id="panel-signatures" role="tabpanel" aria-labelledby="nav-signatures" hidden>
+      <div class="page-head">
+        <h1>Signatures</h1>
+        <p class="muted">Sign your PDF documents with your own signing key, and check who signed a PDF and whether it was changed afterwards. The signature is stored inside the PDF itself.</p>
+      </div>
+
+      <section class="card" id="sigkey-card">
+        <div class="card-head">
+          <h2>Your signing key</h2>
+          <p class="muted">A separate key pair from the one you use to share data. The public half is saved here so others can verify you. The private half is shown once and never stored.</p>
+        </div>
+        <div id="sigkey-body"></div>
+      </section>
+
+      <section class="card" id="verify-card">
+        <div class="card-head">
+          <h2>Verify a PDF</h2>
+          <p class="muted">Choose any PDF. We check that nothing changed since it was signed and that the signer is a registered user. To sign one of your own PDFs, open My vault.</p>
+        </div>
+        <form id="verify-form" novalidate>
+          <div class="field">
+            <label for="v-file">PDF file</label>
+            <input id="v-file" type="file" accept=".pdf,application/pdf">
+          </div>
+          <p class="field-error" id="v-error" role="alert"></p>
+          <div class="card-foot">
+            <p class="muted small">The file is checked on the server and is not saved.</p>
+            <button class="btn btn-primary" type="submit" id="v-submit">Verify signature</button>
+          </div>
+        </form>
+      </section>
+    </section>
   </main>
 </div>
 
@@ -378,6 +413,49 @@
   <div class="dialog-actions">
     <button type="button" class="btn btn-quiet" id="ap-copy">Copy</button>
     <button type="button" class="btn btn-primary" data-close>Done</button>
+  </div>
+</dialog>
+
+<dialog id="sigkey-dialog" aria-labelledby="sk-title">
+  <h2 id="sk-title">Save your signing key</h2>
+  <div class="notice notice-warn">
+    <strong>Shown once, never stored.</strong>
+    This key signs your PDFs. Anyone who has it can sign as you, and there is no way to get a copy later if you lose it. It is a different key from the one you saved at registration.
+  </div>
+  <div class="field">
+    <label for="sk-text">Your signing private key (PEM)</label>
+    <textarea id="sk-text" class="pem-box" rows="9" readonly></textarea>
+  </div>
+  <div class="dialog-actions">
+    <button type="button" class="btn btn-quiet" id="sk-download">Download .pem</button>
+    <button type="button" class="btn btn-primary" id="sk-continue">I've saved it, continue</button>
+  </div>
+</dialog>
+
+<dialog id="sign-dialog" aria-labelledby="sg-title" class="wide">
+  <form novalidate id="sign-form">
+    <h2 id="sg-title">Sign a PDF</h2>
+    <p class="muted small" id="sg-item-label"></p>
+    <div class="field">
+      <label for="sg-private">Your signing private key</label>
+      <textarea id="sg-private" class="pem-box" rows="7" placeholder="-----BEGIN RSA PRIVATE KEY-----"></textarea>
+      <p class="hint">The key you saved when you created your signing key (not the one from registration). Sent for this request only, never stored. The signed PDF is added to your vault as a new item and the original is not changed.</p>
+    </div>
+    <p class="field-error" id="sg-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="btn btn-quiet" data-close>Cancel</button>
+      <button type="submit" class="btn btn-primary" id="sg-submit">Sign PDF</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="verify-dialog" aria-labelledby="vd-title" class="wide">
+  <h2 id="vd-title">Verification result</h2>
+  <p class="muted small" id="vd-meta"></p>
+  <div id="vd-summary"></div>
+  <div id="vd-body"></div>
+  <div class="dialog-actions">
+    <button type="button" class="btn btn-primary" data-close>Close</button>
   </div>
 </dialog>
 

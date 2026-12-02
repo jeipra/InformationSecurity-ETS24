@@ -135,6 +135,21 @@
     'Permintaan sudah diputuskan': 'This request has already been decided.',
     'Peminta belum punya public key': 'The requester has no public key yet, so a key cannot be wrapped for them.',
     'Kamu belum punya data untuk dibagikan': 'You have no data to share yet. Submit your details or files first.',
+    'Kamu sudah punya signing key': 'You already have a signing key. It cannot be replaced.',
+    'Kamu belum punya signing key. Buat dulu di /keys/signing/generate': 'You do not have a signing key yet. Create one in the Signatures tab first.',
+    'Private key wajib diisi': 'Paste your signing private key.',
+    'Private key tidak cocok dengan signing key terdaftar': 'That is not your signing key. Use the key from the Signatures tab, not the one from registration.',
+    'Dokumen tidak ditemukan': 'That document was not found.',
+    'Dokumen ini bukan PDF': 'That document is not a valid PDF.',
+    'File bukan PDF': 'That file is not a PDF.',
+    'File berekstensi .pdf bukan PDF yang valid': 'That file has a .pdf name but is not a real PDF.',
+    'Kirim file PDF, atau item_id dan password': 'Choose a PDF file first.',
+    'PDF ini sudah memiliki tanda tangan': 'This PDF is already signed. Signing it again is not supported.',
+    'PDF terenkripsi tidak bisa ditandatangani': 'Password-protected PDFs cannot be signed.',
+    'File PDF rusak atau tidak bisa dibaca': 'This PDF is damaged or cannot be read.',
+    'PDF tidak memiliki halaman': 'This PDF has no pages.',
+    'Format key tidak valid': 'That does not look like a valid private key.',
+    'Yang diberikan bukan private key': 'That is a public key. Paste your private key.',
   };
 
   class ApiError extends Error {
@@ -202,7 +217,7 @@
   }
 
   //State
-  const state = { user: null, password: null, items: [], uploading: 0, users: [], incoming: [], outgoing: [], shared: [] };
+  const state = { user: null, password: null, items: [], uploading: 0, users: [], incoming: [], outgoing: [], shared: [], signing: null };
   const CANCELLED = Symbol('cancelled');
 
   window.addEventListener('beforeunload', (e) => {
@@ -282,10 +297,11 @@
 
   function resetSession(message) {
     state.user = null; state.password = null; state.items = [];
-    state.users = []; state.incoming = []; state.outgoing = []; state.shared = [];
+    state.users = []; state.incoming = []; state.outgoing = []; state.shared = []; state.signing = null;
     try { sessionStorage.removeItem('oprec_user'); } catch { /* storage unavailable */ }
     renderVault();
     renderRequests();
+    renderSigningKey();
     showAuth(message);
   }
 
@@ -324,7 +340,7 @@
     });
   }
 
-  const TAB_NAMES = ['submit', 'vault', 'requests'];
+  const TAB_NAMES = ['submit', 'vault', 'requests', 'signatures'];
   function setTab(name) {
     TAB_NAMES.forEach((t) => {
       $(`#nav-${t}`).setAttribute('aria-selected', String(t === name));
@@ -333,6 +349,7 @@
     window.scrollTo({ top: 0 });
     if (name === 'vault') refreshItems();
     if (name === 'requests') refreshRequests();
+    if (name === 'signatures') refreshSigningKey();
   }
   wireTabs(TAB_NAMES.map((t) => $(`#nav-${t}`)), (t) => setTab(t.id.replace('nav-', '')));
 
@@ -638,6 +655,13 @@
     const shareBtn = el('button', { type: 'button', class: 'copy-btn', text: 'Share key', 'aria-label': `Share a decryption key for ${itemLabel(item)}` });
     shareBtn.addEventListener('click', () => openShareDialog(item));
     buttons.push(shareBtn);
+    if (isPdfDocument(item)) {
+      const signBtn = el('button', { type: 'button', class: 'copy-btn', text: 'Sign', 'aria-label': `Sign ${item.original_name} with your signing key` });
+      signBtn.addEventListener('click', () => openSignDialog(item));
+      const verifyBtn = el('button', { type: 'button', class: 'copy-btn', text: 'Verify', 'aria-label': `Verify the signature in ${item.original_name}` });
+      verifyBtn.addEventListener('click', () => verifyStoredItem(verifyBtn, item));
+      buttons.push(signBtn, verifyBtn);
+    }
     return el('div', { class: 'item' },
       el('div', { class: 'item-main' },
         el('div', { class: 'item-name', text: itemLabel(item) }),
@@ -985,6 +1009,198 @@
     } catch (err) {
       if (err.sessionExpired) { resetSession(err.message); return; }
       errEl.textContent = err.message;
+    }
+  }
+
+  //Digital signatures: signing key, sign a PDF, verify a PDF
+  const isPdfDocument = (item) => item.kind === 'DOCUMENT' && extOf(item.original_name) === 'pdf';
+
+  function downloadText(text, filename) {
+    const blob = new Blob([text], { type: 'application/x-pem-file' });
+    const url = URL.createObjectURL(blob);
+    const a = el('a', { href: url, download: filename });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  //Signing key (private half shown once, like the key from registration)
+  async function refreshSigningKey() {
+    try {
+      const res = await request('/keys/signing');
+      state.signing = await res.json();
+      renderSigningKey();
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  function renderSigningKey() {
+    const root = $('#sigkey-body');
+    if (!state.signing) { root.replaceChildren(); return; }
+    if (state.signing.has_key) {
+      root.replaceChildren(
+        el('div', { class: 'notice notice-ok' }, el('strong', { text: 'You have a signing key.' }), ' You can sign PDFs from My vault.'),
+        el('dl', { class: 'kv' },
+          el('dt', { text: 'Key fingerprint' }), el('dd', { text: state.signing.fingerprint }),
+        ),
+        el('p', { class: 'hint', text: 'The fingerprint identifies your public key. It is how a signed PDF points back to you. Your private key is not stored here, so keep your saved copy safe.' }));
+      return;
+    }
+    const btn = el('button', { type: 'button', class: 'btn btn-primary', text: 'Create signing key' });
+    btn.addEventListener('click', () => createSigningKey(btn));
+    root.replaceChildren(
+      el('p', { class: 'muted', text: 'You do not have a signing key yet. You need one before you can sign a PDF.' }),
+      el('div', { class: 'card-foot' }, el('p', { class: 'muted small', text: 'Needs your password. The private key is shown once.' }), btn));
+  }
+
+  function showSigningKey(pem, username) {
+    return new Promise((resolve) => {
+      const dlg = $('#sigkey-dialog');
+      $('#sk-text').value = pem;
+      $('#sk-download').onclick = () => downloadText(pem, `${username}_signing_private_key.pem`);
+      $('#sk-continue').onclick = () => dlg.close();
+      dlg.addEventListener('close', () => { $('#sk-text').value = ''; resolve(); }, { once: true });
+      dlg.showModal();
+    });
+  }
+
+  async function createSigningKey(btn) {
+    const label = btn.textContent;
+    btn.disabled = true; btn.textContent = 'Creating…';
+    try {
+      const out = await withPassword('Your password confirms that you are creating a signing key.', (pw) =>
+        request('/keys/signing/generate', { method: 'POST', json: { password: pw } }).then((r) => r.json()));
+      if (out === CANCELLED) return;
+      await showSigningKey(out.private_key, state.user || 'user');
+      toast('Signing key created.');
+    } catch (err) {
+      handleError(err);
+    } finally {
+      btn.disabled = false; btn.textContent = label;
+      refreshSigningKey();
+    }
+  }
+
+  //Sign a PDF from the vault
+  const signDialog = $('#sign-dialog');
+
+  function openSignDialog(item) {
+    signDialog.dataset.itemId = item.id;
+    $('#sg-item-label').textContent = `${item.original_name} · item ID ${item.id}`;
+    $('#sg-private').value = '';
+    $('#sg-error').textContent = '';
+    signDialog.showModal();
+  }
+  signDialog.addEventListener('close', () => { $('#sg-private').value = ''; });
+
+  $('#sign-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const itemId = signDialog.dataset.itemId;
+    const priv = $('#sg-private').value.trim();
+    $('#sg-error').textContent = '';
+    if (!priv) { $('#sg-error').textContent = 'Paste your signing private key.'; return; }
+
+    const btn = $('#sg-submit');
+    btn.disabled = true; btn.textContent = 'Signing…';
+    try {
+      const out = await withPassword('Your password decrypts the PDF so it can be signed, and encrypts the signed copy.', (pw) => {
+        const form = new FormData();
+        form.append('password', pw);
+        form.append('private_key', priv);
+        return request(`/sign/${itemId}`, { method: 'POST', form }).then((r) => r.json());
+      });
+      if (out === CANCELLED) return;
+      $('#sg-private').value = '';
+      signDialog.close();
+      toast('PDF signed. The signed copy was added to your vault.');
+      refreshItems();
+    } catch (err) {
+      if (err.sessionExpired) { signDialog.close(); resetSession(err.message); return; }
+      $('#sg-error').textContent = err.message;
+    } finally {
+      btn.disabled = false; btn.textContent = 'Sign PDF';
+    }
+  });
+
+  //Verify: show what the server found
+  const VERIFY_STATUS = {
+    valid: 'Valid',
+    modified: 'Not valid: the document was changed after signing, or the signature does not match',
+    unknown_signer: 'Unknown signer: the key behind this signature is not registered here',
+    malformed: 'Damaged: the signature data cannot be read',
+    invalid: 'Not valid',
+  };
+
+  function formatIso(iso) {
+    const d = new Date(iso);
+    return isNaN(d) ? iso : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+  }
+
+  function showVerifyResult(result, label) {
+    const sigs = result.signatures || [];
+    $('#vd-meta').textContent = label;
+
+    let summary;
+    if (!sigs.length) {
+      summary = el('div', { class: 'notice notice-warn' }, el('strong', { text: 'No signature found.' }), ' This PDF has not been signed.');
+    } else if (result.valid) {
+      summary = el('div', { class: 'notice notice-ok' }, el('strong', { text: 'Signature valid.' }), ' The document has not changed since it was signed.');
+    } else {
+      summary = el('div', { class: 'notice notice-bad' }, el('strong', { text: 'Signature not valid.' }), ' Do not trust this document.');
+    }
+    $('#vd-summary').replaceChildren(summary);
+
+    $('#vd-body').replaceChildren(...sigs.map((s, i) => el('section', { class: 'group' },
+      sigs.length > 1 ? el('h2', { text: `Signature ${i + 1}` }) : null,
+      el('dl', { class: 'kv' },
+        el('dt', { text: s.valid ? 'Signer' : 'Claimed signer' }), el('dd', { class: s.signer ? '' : 'is-empty', text: s.signer || 'Unknown' }),
+        el('dt', { text: 'Result' }), el('dd', { text: VERIFY_STATUS[s.status] || s.status }),
+        s.signed_at ? [el('dt', { text: 'Signed at' }), el('dd', { text: formatIso(s.signed_at) })] : null,
+        s.fingerprint ? [el('dt', { text: 'Key fingerprint' }), el('dd', { class: 'pem-box', text: s.fingerprint })] : null,
+        s.doc_sha256 ? [el('dt', { text: 'Document hash' }), el('dd', { class: 'pem-box', text: s.doc_sha256 })] : null),
+      el('p', { class: 'hint', text: 'The signing time is written by the signer and is not certified by an independent time service.' }))));
+
+    $('#verify-dialog').showModal();
+  }
+
+  $('#verify-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const file = $('#v-file').files[0];
+    const errEl = $('#v-error');
+    errEl.textContent = '';
+    if (!file) { errEl.textContent = 'Choose a PDF first.'; return; }
+    if (extOf(file.name) !== 'pdf') { errEl.textContent = 'Choose a PDF file.'; return; }
+    if (file.size === 0) { errEl.textContent = 'This file is empty. Choose a different one.'; return; }
+    if (file.size > 25 * MB) { errEl.textContent = `This file is ${formatBytes(file.size)}. The limit is 25 MB.`; return; }
+
+    const btn = $('#v-submit');
+    btn.disabled = true; btn.textContent = 'Verifying…';
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await request('/verify', { method: 'POST', form });
+      showVerifyResult(await res.json(), file.name);
+    } catch (err) {
+      if (err.sessionExpired) { resetSession(err.message); return; }
+      errEl.textContent = err.message;
+    } finally {
+      btn.disabled = false; btn.textContent = 'Verify signature';
+    }
+  });
+
+  async function verifyStoredItem(btn, item) {
+    try {
+      const out = await withBusy(btn, 'Verifying…', () =>
+        withPassword(reasonFor(item), (pw) => {
+          const form = new FormData();
+          form.append('item_id', String(item.id));
+          form.append('password', pw);
+          return request('/verify', { method: 'POST', form }).then((r) => r.json());
+        }));
+      if (out === CANCELLED) return;
+      showVerifyResult(out, item.original_name);
+    } catch (err) {
+      handleError(err);
     }
   }
 

@@ -261,7 +261,6 @@ def sign_pdf(pdf_bytes, private_key_pem, signer_name):
 
 
 # 4. Verification
-
 def _check_one(pdf, match, lookup_key):
     """Verify one /ByteRange. Returns a result dict; never raises."""
     result = {"valid": False, "status": "invalid", "signer": None,
