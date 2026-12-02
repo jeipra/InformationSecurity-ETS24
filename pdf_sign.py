@@ -33,9 +33,7 @@ class PDFSignError(ValueError):
     """Raised with a human-readable message when signing cannot continue."""
 
 
-
 # 1. Keys
-
 def _load_key(pem, want_private):
     try:
         key = RSA.import_key(pem)
@@ -49,13 +47,11 @@ def _load_key(pem, want_private):
 
 
 def public_key_fingerprint(public_key_pem):
-    """SHA-256 of the DER (SubjectPublicKeyInfo) public key, as hex."""
     key = _load_key(public_key_pem, want_private=False)
     return hashlib.sha256(key.publickey().export_key(format="DER")).hexdigest()
 
 
 def keys_match(private_key_pem, public_key_pem):
-    """True if the private key belongs to the registered public key."""
     priv = _load_key(private_key_pem, want_private=True)
     pub = _load_key(public_key_pem, want_private=False)
     return int(priv.n) == int(pub.n) and int(priv.e) == int(pub.e)
@@ -258,8 +254,6 @@ def sign_pdf(pdf_bytes, private_key_pem, signer_name):
         "signed_at": signed_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
-
-
 # 4. Verification
 def _check_one(pdf, match, lookup_key):
     """Verify one /ByteRange. Returns a result dict; never raises."""
@@ -332,7 +326,6 @@ def _check_one(pdf, match, lookup_key):
     result.update(valid=True, status="valid",
                   reason="Dokumen utuh dan ditandatangani oleh pemilik key terdaftar")
     return result
-
 
 def verify_pdf(pdf_bytes, lookup_key):
     results = [_check_one(pdf_bytes, m, lookup_key)

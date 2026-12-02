@@ -95,6 +95,78 @@ Generate it once and keep it outside the repository. If it is lost or changed, t
 
 **Limitation.** Anyone who has both the database and the master key can open every stored key, and these keys are enough to decrypt the matching files without the user's password. The master key must be protected like any other server secret.
 
+## Assignment 3: Digital Signature
+
+Encryption keeps a document secret, but it does not tell anyone that the document is genuine or that it has not been changed. In this portal the committee relies on PDFs that applicants submit (CV, motivation letter, portfolio), so a PDF can now be **digitally signed by its owner**, and anyone can **verify** it afterwards.
+
+- **Who signs what:** the owner of a PDF signs it with their own private signing key.
+- **Who verifies what:** any logged-in user (for example a committee member who received the file) uploads the PDF and the server checks two things: the file is unchanged since it was signed, and the signature belongs to a registered user.
+
+**Done**
+
+- **Key pair for signing (generated when the user does not have one).**
+  - `db.py`: `users.sign_public_key` and `users.sign_key_fingerprint` (SHA-256 of the DER public key, unique). Older databases are migrated automatically.
+  - `GET /keys/signing`: whether I have a signing key, and its fingerprint.
+  - `POST /keys/signing/generate`: needs the password and makes an RSA-2048 key pair. The public key is stored; the private key is returned **once** (`Cache-Control: no-store`) and never stored, the same way as the key from registration. An existing key is never replaced, because every earlier signature depends on it.
+  - This key pair is separate from the one used to share symmetric keys (Assignment 2): a key should do one job.
+- **Signing.** `POST /sign/<item_id>` (password and private key in the request, used for that request only):
+  1. checks the private key matches the registered signing public key,
+  2. decrypts the owner's PDF with their password,
+  3. signs it with `pdf_sign.sign_pdf()`,
+  4. encrypts the signed PDF like any other upload (three copies) and saves it as a **new item** (`<name>_signed.pdf`). The original is not changed.
+  - Every signing is also recorded in the `signatures` table (signer, source item, signed item, key fingerprint, document hash, time).
+- **Signature embedded in the PDF.** The signature lives inside the file (see "How the signature is embedded"), not only in the database. Download the signed copy and the signature travels with it.
+- **Verification.** `POST /verify` takes an uploaded PDF (`file`) or one of my own stored documents (`item_id` and `password`) and returns the result of every signature found: `valid`, `modified`, `unknown_signer` or `malformed`, with the signer, signing time, key fingerprint and document hash.
+- **Upload check.** `POST /upload` rejects a file named `.pdf` that does not start with `%PDF-`, so every stored PDF can be signed.
+- **UI.** A **Signatures** tab (create signing key, verify a PDF) and **Sign** / **Verify** buttons on every PDF in My vault.
+
+**Signing and verification are our own code.** `pdf_sign.py` does all of this by hand: the SHA-256 over the signed bytes, the RSASSA-PKCS1-v1_5 padding and the RSA private-key operation, the `/ByteRange` and `/Contents` layout, and the whole verification. Libraries are used only for what the assignment allows: `pycryptodome` for RSA key objects and `hashlib` for SHA-256, and `pypdf` to read and rewrite PDF structure. No library call that signs or verifies a PDF in one step is used.
+
+### How the signature is embedded
+
+An unsigned PDF is rewritten once with `pypdf` (classic xref table), then the signature is appended as a PDF **incremental update**:
+
+```
+[PDF body][page object][catalog object][signature field][/Sig dictionary][xref][trailer][%%EOF]
+```
+
+The `/Sig` dictionary holds `/ByteRange [0 a b c]` and `/Contents <hex>`. The two ranges cover **every byte of the file except the `/Contents` hex string itself**, which is where the signature goes. The `/Contents` value is `"ETS1"`, the signer's key fingerprint (32 bytes), the signature length and the signature, zero-padded to a fixed 2048 bytes. The `/ByteRange` numbers are written with a fixed width first, then replaced after the layout is known, so no byte position moves.
+
+### Design decisions and why
+
+**SHA-256.** Collision-resistant and standard. MD5 and SHA-1 have practical collision attacks, which would let an attacker prepare two different PDFs with the same hash.
+
+**RSA-2048 with PKCS#1 v1.5, written out.** Chosen because it is simple, deterministic and the most widely supported signature scheme in PDF tools. RSA-PSS is stronger in theory; it is a possible upgrade. Keys shorter than 2048 bits are refused. The private-key operation is blinded with a random value and the result is checked with the public key before it is returned, so a computation fault can never produce a bad signature that leaks key material.
+
+**A separate signing key pair.** The sharing key (RSA-OAEP) and the signing key do different jobs. Using one key for both encryption and signing is discouraged, because a weakness in one use can leak into the other.
+
+**The private key is never stored.** The user keeps it and sends it with each signing request, as with the registration key. A database leak therefore cannot be used to sign as someone. The cost is that the server sees the private key for the duration of the request, and a lost key cannot be recovered.
+
+**Verification trusts the database, not the PDF.** The signer is found by the key fingerprint in the signature, and the signature is checked against the public key **registered** for that fingerprint. A key carried inside a PDF is never trusted, so an attacker cannot sign a forged document with their own key and attach it.
+
+**Incremental update with a fixed-size `/Contents`.** The standard way to add a signature without rewriting the document body, and the signed range is exactly known. The verifier also refuses a file whose ranges do not end at the end of the file.
+
+**The signed PDF is saved as a new item.** The original stays untouched. Overwriting it would change the file's key material, which would leave the stored keys (`stored_keys`) and already-shared copies (`share_items`) out of date.
+
+### Threat and failure analysis
+
+| What can go wrong | How the design handles it |
+|---|---|
+| The PDF is changed after signing | The hash of the signed ranges no longer matches, so verification fails (`modified`). Tested by flipping a single bit. |
+| Data is appended or removed after signing | The ranges must cover the whole file except `/Contents`. Anything outside them is rejected. |
+| Public key substitution (attacker signs with their own key and embeds it) | The key comes from the database by fingerprint, never from the PDF. A signature by an unregistered key is reported as `unknown_signer`. |
+| Attacker claims another user's fingerprint | The signature is checked against that user's registered key, so it fails without their private key. |
+| Data hidden in the `/Contents` padding | The padding must be all zero bytes, otherwise the signature is `malformed`. |
+| Signing with the wrong key | `/sign` first checks the key matches the user's registered public key. |
+| Replay or substitution of another document | The signature is bound to the hash of that exact file. A valid signed document stays the same document; a different document needs its own signature. |
+| Signing an already signed PDF | Refused, since rewriting would destroy the first signature. |
+| Stolen private key | Possible if the user loses control of it. The key is never kept on the server; there is no revocation (see limitations). |
+| Wrong or damaged input (not a PDF, encrypted PDF, broken file) | Refused with a clear message instead of producing a file. |
+
+**Limitations.** One signature per document. The signing time is written by the signer and is not certified by a time service, so it is not proof of when the document was signed. There is no certificate authority, certificate chain or revocation: trust comes from the registered key. Python's big-number arithmetic is not formally constant-time, so blinding reduces but does not remove timing leakage. The first signing rewrites the PDF once through `pypdf`. The signature format is our own (`/SubFilter /ETS24.RSA.SHA256`), so third-party readers such as Adobe Acrobat open the PDF normally but cannot verify the signature. Making it verifiable there (an X.509 certificate and a CMS/PKCS#7 `adbe.pkcs7.detached` signature) is the bonus requirement and is **not implemented yet**.
+
+**Setup.** Nothing extra: `pypdf` is in `requirements.txt`, and no new environment variable is needed for signing.
+
 ## 4. Running it locally
 
 ```bash
@@ -107,9 +179,10 @@ Before approving a request, set `OPREC_MASTER_KEY` (see Assignment 2, third requ
 ## 5. Project structure
 
 ```
-app.py            Flask routes: auth, profile, upload, download, access requests
+app.py            Flask routes: auth, profile, upload, download, access requests, signing keys, sign, verify
 crypto_core.py     AES/DES/RC4 encryption, PBKDF2, HMAC, RSA key wrapping, share keys, master-key sealing, benchmark()
-db.py              SQLite schema (users, items, item_copies, access_requests, shares, share_items, stored_keys) and connection helper
+pdf_sign.py        PDF digital signature: hashing, RSA PKCS#1 v1.5 sign/verify, embedding (/ByteRange, /Contents), verification
+db.py              SQLite schema (users, items, item_copies, access_requests, shares, share_items, stored_keys, signatures) and connection helper
 static/            Frontend: index.html, app.js, style.css
 ```
 
@@ -120,3 +193,7 @@ Originally, we can't decide what database we should use for how much option they
 [Conversation History](https://chatgpt.com/s/t_6ae0ba76ce2081918926f4119c38379a)
 
 <img width="712" height="724" alt="image" src="https://github.com/user-attachments/assets/6e2d1e48-a1bb-47af-af73-4437901f7ea3" />
+
+We also used Claude (Anthropic) to draft the written reports for Assignment 2 and Assignment 3 (separate reports, maximum 2 A4 pages each). We gave it the project files, the report requirements for each assignment and a sample report PDF to follow for the formatting. It wrote the drafts from the code in the repository. At that point the project had no digital-signature code yet, so the draft for Assignment 3 described a proposed design instead. We then asked it to adjust the result: remove the cover page and use a plain title, rename the Assignment 2 report to "Key Sharing", and cut the text so each report fits on 2 pages.
+
+[Screenshot of the conversation](doc/screenshot-claude-informationsecurity.pdf)
