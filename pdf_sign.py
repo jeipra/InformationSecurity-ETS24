@@ -8,15 +8,16 @@ import struct
 from datetime import datetime, timezone
 
 from Crypto.PublicKey import RSA
+from pdf_cms import build_cms, parse_cms
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (
     ArrayObject, DictionaryObject, IndirectObject, NameObject, NumberObject,
 )
 
 
-SUBFILTER = b"/ETS24.RSA.SHA256"      # our own signature format name
+SUBFILTER = b"/adbe.pkcs7.detached"
 BLOB_MAGIC = b"ETS1"
-CONTENTS_HEX_LEN = 4096               # room for 2048 bytes: enough for RSA-4096
+CONTENTS_HEX_LEN = 32768  # 16 KiB for DER CMS and certificate
 MIN_KEY_BITS = 2048
 BYTERANGE_PLACEHOLDER = b"[0 0000000000 0000000000 0000000000]"
 
@@ -236,8 +237,7 @@ def sign_pdf(pdf_bytes, private_key_pem, signer_name):
 
     # Hash everything except the Contents string, then sign the hash.
     digest = hashlib.sha256(bytes(full[:c_open]) + bytes(full[c_close:])).digest()
-    signature = rsa_sign_digest(key, digest)
-    blob = BLOB_MAGIC + fingerprint + struct.pack(">H", len(signature)) + signature
+    blob = build_cms(key, digest, signer_name, rsa_sign_digest)
     hex_blob = blob.hex().upper().encode()
     if len(hex_blob) > CONTENTS_HEX_LEN:
         raise PDFSignError("Tanda tangan terlalu besar untuk ruang yang disediakan")
@@ -282,13 +282,19 @@ def _check_one(pdf, match, lookup_key):
         raw = bytes.fromhex(gap[1:-1].decode())
     except ValueError:
         return fail("malformed", "Isi /Contents rusak")
-    if len(raw) < 38 or raw[:4] != BLOB_MAGIC:
-        return fail("malformed", "Format tanda tangan tidak dikenali")
-    fingerprint = raw[4:36].hex()
-    (sig_len,) = struct.unpack(">H", raw[36:38])
-    signature = raw[38:38 + sig_len]
-    if len(signature) != sig_len or raw[38 + sig_len:].strip(b"\x00"):
-        return fail("malformed", "Isi /Contents rusak atau berisi data tersembunyi")
+    if raw.startswith(BLOB_MAGIC):
+        if len(raw) < 38 or raw[:4] != BLOB_MAGIC:
+            return fail("malformed", "Format tanda tangan tidak dikenali")
+        fingerprint = raw[4:36].hex()
+        (sig_len,) = struct.unpack(">H", raw[36:38])
+        signature = raw[38:38 + sig_len]
+        if len(signature) != sig_len or raw[38 + sig_len:].strip(b"\x00"):
+            return fail("malformed", "Isi /Contents rusak atau berisi data tersembunyi")
+    else:
+        try:
+            fingerprint, signature = parse_cms(raw)
+        except Exception:
+            return fail("malformed", "Format CMS tidak valid atau tidak didukung")
     result["fingerprint"] = fingerprint
 
     m = _M_RE.search(pdf[max(0, match.start() - 400):match.start()])
