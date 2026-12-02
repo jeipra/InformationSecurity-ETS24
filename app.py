@@ -15,6 +15,9 @@ from crypto_core import (
     load_master_key, seal_key, open_key, key_fingerprint,
     generate_symmetric_key, encrypt_file_with_key, decrypt_shared_file,
 )
+from pdf_sign import (
+    sign_pdf, verify_pdf, public_key_fingerprint, keys_match, PDFSignError,
+)
 import sqlite3
 
 import json
@@ -177,6 +180,14 @@ def upload():
     token = uuid.uuid4().hex
     tmp_path = os.path.join("tmp", token)
     file.save(tmp_path)
+
+    # A file that claims to be a PDF must really be one, so it can be signed later.
+    if file.filename.lower().endswith(".pdf"):
+        with open(tmp_path, "rb") as f:
+            is_pdf = f.read(5) == b"%PDF-"
+        if not is_pdf:
+            os.remove(tmp_path)
+            return jsonify(error="File berekstensi .pdf bukan PDF yang valid"), 400
 
     enc_paths = []
     try:
@@ -703,6 +714,194 @@ def retrieve_key(item_id, algo):
     return resp
 
 
+# ----------------------------------------------------------------------
+# Assignment 3: digital signatures on PDF documents.
+# Each user has a SIGNING key pair that is separate from the key pair used
+# to share symmetric keys (a key should do one job). As with the sharing key,
+# the private half is handed to the user once and never stored: they send it
+# with each signing request, and the server uses it for that request only.
+# ----------------------------------------------------------------------
+def _lookup_signing_key(fingerprint):
+    """The registered signing key for a fingerprint: (username, public_pem) or None."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT username, sign_public_key FROM users WHERE sign_key_fingerprint = ?",
+            (fingerprint,),
+        ).fetchone()
+    return (row["username"], row["sign_public_key"]) if row else None
+
+
+def _decrypt_own_document(item_id, password):
+    """Decrypt one of my DOCUMENT items. Returns (original_name, bytes) or (None, error_response)."""
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT i.original_name, c.enc_path
+               FROM items i JOIN item_copies c ON c.item_id = i.id
+               WHERE i.id = ? AND i.user_id = ? AND i.kind = 'DOCUMENT'
+                     AND c.algorithm = 'AES'""",
+            (item_id, session["user_id"]),
+        ).fetchone()
+    if not row:
+        return None, (jsonify(error="Dokumen tidak ditemukan"), 404)
+
+    out_path = os.path.join("tmp", uuid.uuid4().hex)
+    try:
+        decrypt_file(row["enc_path"], out_path, password)
+        with open(out_path, "rb") as f:
+            data = f.read()
+    except ValueError as e:
+        return None, (jsonify(error=str(e)), 400)
+    finally:
+        _remove_files([out_path])
+    return row["original_name"], data
+
+
+@app.get("/keys/signing")
+@login_required
+def signing_key_status():
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT sign_key_fingerprint FROM users WHERE id = ?", (session["user_id"],)
+        ).fetchone()
+    fp = row["sign_key_fingerprint"] if row else None
+    return jsonify(has_key=bool(fp), fingerprint=fp)
+
+
+@app.post("/keys/signing/generate")
+@login_required
+def generate_signing_key():
+    """
+    Make a signing key pair for a user who does not have one yet. The public
+    key is stored; the private key is returned ONCE and cannot be recovered.
+    An existing key is never replaced, because every earlier signature is
+    tied to it.
+    """
+    data = request.get_json(silent=True) or {}
+    if not password_is_valid(session["user_id"], data.get("password") or ""):
+        return jsonify(error="Password salah"), 401
+
+    public_pem, private_pem = generate_rsa_keypair()
+    fingerprint = public_key_fingerprint(public_pem)
+
+    with get_conn() as conn:
+        cur = conn.execute(
+            """UPDATE users SET sign_public_key = ?, sign_key_fingerprint = ?
+               WHERE id = ? AND sign_public_key IS NULL""",
+            (public_pem.decode(), fingerprint, session["user_id"]),
+        )
+    if cur.rowcount != 1:
+        return jsonify(error="Kamu sudah punya signing key"), 409
+
+    resp = jsonify(message="Signing key dibuat. Simpan private key ini, tidak bisa diambil lagi.",
+                   private_key=private_pem.decode(), fingerprint=fingerprint)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, 201
+
+
+@app.post("/sign/<int:item_id>")
+@login_required
+def sign_document(item_id):
+    """
+    Sign one of my PDF documents with my private signing key. The signed PDF
+    is saved as a NEW item, and the original is left untouched.
+    """
+    password = request.form.get("password") or ""
+    private_key_pem = request.form.get("private_key") or ""
+
+    if not password_is_valid(session["user_id"], password):
+        return jsonify(error="Password salah"), 401
+    if not private_key_pem:
+        return jsonify(error="Private key wajib diisi"), 400
+
+    with get_conn() as conn:
+        me = conn.execute(
+            "SELECT sign_public_key, sign_key_fingerprint FROM users WHERE id = ?",
+            (session["user_id"],),
+        ).fetchone()
+    if not me or not me["sign_public_key"]:
+        return jsonify(error="Kamu belum punya signing key. Buat dulu di /keys/signing/generate"), 409
+
+    # The key must be MY registered key, otherwise nobody could verify the result.
+    try:
+        if not keys_match(private_key_pem, me["sign_public_key"]):
+            return jsonify(error="Private key tidak cocok dengan signing key terdaftar"), 400
+    except PDFSignError as e:
+        return jsonify(error=str(e)), 400
+
+    name, data = _decrypt_own_document(item_id, password)
+    if name is None:
+        return data
+    if not data.startswith(b"%PDF-"):
+        return jsonify(error="Dokumen ini bukan PDF"), 400
+
+    try:
+        signed, info = sign_pdf(data, private_key_pem, session_username())
+    except PDFSignError as e:
+        return jsonify(error=str(e)), 400
+
+    stem = name[:-4] if name.lower().endswith(".pdf") else name
+    tmp_path = os.path.join("tmp", uuid.uuid4().hex)
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(signed)
+        new_item = save_encrypted(session["user_id"], "DOCUMENT",
+                                  secure_filename(f"{stem}_signed.pdf"), tmp_path, password)
+    finally:
+        _remove_files([tmp_path])
+
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO signatures (signer_id, source_item_id, signed_item_id,
+                                       key_fingerprint, doc_sha256, signed_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (session["user_id"], item_id, new_item, info["fingerprint"],
+             info["doc_sha256"], info["signed_at"]),
+        )
+
+    return jsonify(message="PDF berhasil ditandatangani", signed_item_id=new_item,
+                   fingerprint=info["fingerprint"], doc_sha256=info["doc_sha256"],
+                   signed_at=info["signed_at"]), 201
+
+
+def session_username():
+    with get_conn() as conn:
+        row = conn.execute("SELECT username FROM users WHERE id = ?",
+                           (session["user_id"],)).fetchone()
+    return row["username"]
+
+
+@app.post("/verify")
+@login_required
+def verify_document():
+    """
+    Verify the signature(s) inside a PDF: either an uploaded file ("file"),
+    or one of my own stored documents ("item_id" + "password"). The result
+    comes only from the bytes of the PDF and the signing keys registered in
+    this system.
+    """
+    file = request.files.get("file")
+    if file and file.filename:
+        data = file.read()
+    elif request.form.get("item_id"):
+        try:
+            item_id = int(request.form["item_id"])
+        except ValueError:
+            return jsonify(error="item_id tidak valid"), 400
+        password = request.form.get("password") or ""
+        if not password_is_valid(session["user_id"], password):
+            return jsonify(error="Password salah"), 401
+        name, data = _decrypt_own_document(item_id, password)
+        if name is None:
+            return data
+    else:
+        return jsonify(error="Kirim file PDF, atau item_id dan password"), 400
+
+    if not data.startswith(b"%PDF-"):
+        return jsonify(error="File bukan PDF"), 400
+
+    return jsonify(verify_pdf(data, _lookup_signing_key))
+
+
 PROFILE_FIELDS = ["nama_lengkap", "nrp", "no_hp", "riwayat_medis", "domisili"]
 
 
@@ -795,5 +994,3 @@ def read_profile(item_id, algo):
 
 if __name__ == "__main__":
     app.run(debug=True)
-
-

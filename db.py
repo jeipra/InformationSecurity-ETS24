@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS users (
     username      TEXT NOT NULL UNIQUE,
     password_hash BLOB NOT NULL,          -- bcrypt
     public_key    TEXT,                   -- RSA public key (PEM), for key sharing
+    sign_public_key      TEXT,            -- RSA public key (PEM), for digital signatures only
+    sign_key_fingerprint TEXT,            -- SHA-256 of that key's DER form, used to find the signer
     created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -67,6 +69,16 @@ CREATE TABLE IF NOT EXISTS stored_keys (
     created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (item_id, algorithm)
 );
+
+CREATE TABLE IF NOT EXISTS signatures (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    signer_id          INTEGER NOT NULL REFERENCES users(id),
+    source_item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,  -- the PDF that was signed
+    signed_item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,  -- the signed copy
+    key_fingerprint    TEXT NOT NULL,     -- fingerprint of the signing public key used
+    doc_sha256         TEXT NOT NULL,     -- hash of the signed byte ranges
+    signed_at          TEXT NOT NULL      -- UTC, as written into the PDF
+);
 """
 
 def get_conn():
@@ -81,3 +93,9 @@ def init_db():
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
         if "public_key" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN public_key TEXT")
+        if "sign_public_key" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN sign_public_key TEXT")
+        if "sign_key_fingerprint" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN sign_key_fingerprint TEXT")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_sign_fp "
+                     "ON users(sign_key_fingerprint) WHERE sign_key_fingerprint IS NOT NULL")

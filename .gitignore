@@ -12,3 +12,7 @@ cookie*.txt
 
 # file tes
 hasil_*.mp4
+
+# private key hasil tes & PDF hasil tes
+*.pem
+signed_*.pdf
