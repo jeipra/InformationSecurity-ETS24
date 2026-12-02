@@ -56,17 +56,13 @@ def keys_match(private_key_pem, public_key_pem):
     pub = _load_key(public_key_pem, want_private=False)
     return int(priv.n) == int(pub.n) and int(priv.e) == int(pub.e)
 
-
-
 # 2. RSASSA-PKCS1-v1_5 with SHA-256, written out
-
 def _emsa_pkcs1_v15(digest, em_len):
     """EMSA-PKCS1-v1_5 encoding: 00 01 FF..FF 00 || DigestInfo || digest."""
     t = _SHA256_DIGESTINFO + digest
     if em_len < len(t) + 11:
         raise PDFSignError("Key terlalu pendek untuk SHA-256")
     return b"\x00\x01" + b"\xff" * (em_len - len(t) - 3) + b"\x00" + t
-
 
 def rsa_sign_digest(private_key, digest):
     n, e, d = int(private_key.n), int(private_key.e), int(private_key.d)
@@ -82,7 +78,6 @@ def rsa_sign_digest(private_key, digest):
     if pow(s, e, n) != m:
         raise PDFSignError("Kesalahan komputasi RSA terdeteksi, tanda tangan dibatalkan")
     return s.to_bytes(k, "big")
-
 
 def rsa_verify_digest(public_key, digest, signature):
     n, e = int(public_key.n), int(public_key.e)
